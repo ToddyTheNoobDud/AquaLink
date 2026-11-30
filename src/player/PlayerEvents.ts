@@ -171,6 +171,9 @@ export default class PlayerEvents {
   /** Mark voice disconnected and forward socketClosed. Doesn't automatically rejoin. */
   public async socketClosed(payload: PlayerEventPayload) {
     this.player.connected = false
+    if (payload.code === 4006) {
+      this.player.connection.invalidateSession()
+    }
     this.player.emit('socketClosed', payload)
     this.aqua.emit('socketClosed', this.player, payload)
   }

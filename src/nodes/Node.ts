@@ -249,7 +249,7 @@ export default class Node extends EventEmitter {
         player.position = parsed.state.position
         player.timestamp = parsed.state.time
         player.ping = parsed.state.ping
-        player.connected = parsed.state.connected
+        player.connection.setNodeConnected(parsed.state.connected)
         player.emit('playerUpdate', parsed)
         this.aqua.emit('playerUpdate', player, parsed)
         break
