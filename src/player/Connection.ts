@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type Aqua from '../aqua/Aqua.ts'
 import type {
   ConnectionOptions,
@@ -168,6 +169,45 @@ export default class Connection {
     }
   }
 
+  private async confirmRecovery(guildId: string, revision: number) {
+    const { sessionId, token } = this
+    const { node } = this.player
+    const nodeSessionId = node.sessionId
+    const interval = Math.min(
+      1000,
+      (this.aqua.options?.voiceTimeout ?? 15000) / 4
+    )
+    const isPending = () =>
+      !this.connected &&
+      this.recoveryPatch?.revision === revision &&
+      this.voiceRevision === revision &&
+      this.player.node === node &&
+      node.sessionId === nodeSessionId
+
+    // The node may suppress player updates while paused. Poll only until the join settles.
+    while (isPending()) {
+      await delay(interval, undefined, { ref: false })
+      if (!isPending()) {
+        return
+      }
+      let remote
+      try {
+        remote = await node.rest.getPlayer(guildId)
+      } catch {
+        continue
+      }
+      if (
+        isPending() &&
+        remote?.state?.connected === true &&
+        remote.voice?.sessionId === sessionId &&
+        remote.voice?.token === token
+      ) {
+        this.setNodeConnected(true)
+        return
+      }
+    }
+  }
+
   /** Accept VOICE_SERVER_UPDATE data. Identical credentials don't send another PATCH. */
   async setServerUpdate(data: VoiceServerUpdate) {
     if (this.needsNewSession && (!this.pendingJoin || this.pendingLeave)) {
@@ -301,6 +341,9 @@ export default class Connection {
         if (recoveryPatch) {
           recoveryPatch.applied = true
           this.setNodeConnected(response?.state?.connected === true)
+          if (!this.connected) {
+            void this.confirmRecovery(guildId, appliedRevision)
+          }
         } else {
           this.connected = true
           this.pendingJoin?.resolve()
