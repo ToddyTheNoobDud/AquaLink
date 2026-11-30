@@ -154,14 +154,16 @@ export default class Connection {
 
   /** Apply the node's voice status. A recovery needs both the PATCH and confirmation. */
   setNodeConnected(connected: boolean) {
+    // Updates received during the PATCH may still describe the old socket.
     if (
       this.needsNewSession &&
-      this.recoveryPatch?.revision !== this.voiceRevision
+      (!this.recoveryPatch?.applied ||
+        this.recoveryPatch.revision !== this.voiceRevision)
     ) {
       return
     }
     this.player.connected = connected
-    if (connected && this.recoveryPatch?.applied) {
+    if (connected && this.needsNewSession) {
       this.pendingJoin?.resolve()
     }
   }
@@ -281,8 +283,9 @@ export default class Connection {
           this.recoveryPatch = recoveryPatch
           this.connected = false
         }
+        let response
         try {
-          await this.player.updatePlayer(
+          response = await this.player.updatePlayer(
             { voice: { endpoint, token, sessionId, channelId } },
             true
           )
@@ -297,10 +300,9 @@ export default class Connection {
         }
         if (recoveryPatch) {
           recoveryPatch.applied = true
+          this.setNodeConnected(response?.state?.connected === true)
         } else {
           this.connected = true
-        }
-        if (this.connected) {
           this.pendingJoin?.resolve()
         }
       }
