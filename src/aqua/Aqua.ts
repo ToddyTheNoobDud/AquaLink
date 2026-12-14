@@ -1,23 +1,24 @@
-import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import Node from '../nodes/Node.ts'
 import Player from '../player/Player.ts'
+import { throwCleanupErrors } from '../shared/cleanup.ts'
 import type { AquaEventMap } from '../shared/Events.ts'
 import createLogger from '../shared/Logger.ts'
+import { shuffle } from '../shared/shuffle.ts'
 import Track from '../shared/Track.ts'
 import type {
   AquaOptions,
   LoadResult,
   NodeOptions,
   PlayerOptions,
+  PlayerUpdate,
   ResolveOptions,
   ResolveResponse,
-  SavedPlayerData,
   TrackData,
   VoicePacket,
   VoiceUpdatePayload
 } from '../types/shared.ts'
+import { readPlayers, restoreTracks, savePlayers } from './persistence.ts'
 
 export type { ConnectionOptions } from '../types/shared.ts'
 
@@ -47,13 +48,16 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     if (!client) {
       throw new Error('Aqua needs a client for the 1st arg.')
     }
+
     if (!Array.isArray(nodes) || !nodes.length) {
       throw new Error('At least one node is required.')
     }
+
     const names = nodes.map((node) => node.name ?? node.host)
     if (new Set(names).size !== names.length) {
       throw new Error('Node names must be unique.')
     }
+
     this.logger = options.logger ?? createLogger(options.logging?.level)
   }
 
@@ -79,14 +83,9 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
       (node) => node.isUsable
     )
     if (this.loadBalancer === 'random') {
-      for (let index = nodes.length - 1; index > 0; index--) {
-        const other = Math.floor(Math.random() * (index + 1))
-        const node = nodes[index] as Node
-        nodes[index] = nodes[other] as Node
-        nodes[other] = node
-      }
-      return nodes
+      return shuffle(nodes)
     }
+
     return nodes.sort(
       (first, second) => this.nodeLoad(first) - this.nodeLoad(second)
     )
@@ -111,8 +110,10 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
   getNode(name?: string) {
     if (name) {
       const node = this.nodesMap.get(name)
+
       return node?.isUsable ? node : null
     }
+
     return this.leastUsedNodes[0] ?? null
   }
 
@@ -121,6 +122,7 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     if (!this.options.send) {
       throw new Error('Provide options.send to forward Discord voice packets.')
     }
+
     await this.options.send(payload)
   }
 
@@ -129,24 +131,27 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
    * @example await aqua.updateVoiceState({ t: 'VOICE_STATE_UPDATE', d: voiceState })
    */
   async updateVoiceState(packet: VoicePacket) {
-    const guildId = packet.d.guild_id
+    const { guild_id: guildId } = packet.d
     if (!guildId) {
       return
     }
+
     const player = this.players.get(guildId)
     if (!player || player.destroyed) {
       return
     }
-    if (packet.t === 'VOICE_STATE_UPDATE') {
-      if (packet.d.user_id === this.clientId) {
-        await player.connection.setStateUpdate(packet.d)
-      }
-    } else if (packet.t === 'VOICE_SERVER_UPDATE') {
+
+    if (packet.t === 'VOICE_SERVER_UPDATE') {
       await player.connection.setServerUpdate(packet.d)
+    } else if (
+      packet.t === 'VOICE_STATE_UPDATE' &&
+      packet.d.user_id === this.clientId
+    ) {
+      await player.connection.setStateUpdate(packet.d)
     }
   }
 
-  /** Create and join a guild player. Resolves after the voice PATCH succeeds.
+  /** Create and join a guild player. Resolves once the node confirms voice.
    * Returns an existing active player unchanged; waits for a destroyed one's cleanup first.
    * @example const player = await aqua.createConnection({ guildId, voiceChannel })
    */
@@ -155,21 +160,27 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     if (existing) {
       if (existing.destroyed) {
         await existing.destroy()
+
         return this.createConnection(options)
       }
+
       return existing
     }
+
     const node = this.getNode()
     if (!node) {
       throw new Error('No connected node with a ready session is available.')
     }
+
     const PlayerClass = this.options.structures?.Player ?? Player
     const player = new PlayerClass(this, node, options)
     this.players.set(options.guildId, player)
     node.players.add(player)
+
     try {
       this.emit('playerCreate', player)
       await player.connect(options)
+
       return player
     } catch (error) {
       await player.destroy({ skipRemote: true })
@@ -187,38 +198,45 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
         new Error('clientId is required to start aqualink.')
       )
     }
+
     if (this.destroyed) {
       return Promise.reject(new Error('Aqua is destroyed.'))
     }
+
     if (this.initiated) {
       return Promise.resolve(this)
     }
+
     if (this.initializing) {
       return this.initializing
     }
+
     this.clientId = clientId
-    this.initializing = (async () => {
-      try {
-        await this.createNode()
-        if (this.destroyed) {
-          throw new Error('Aqua was destroyed during initialization.')
-        }
-        this.initiated = true
-        this.logger.info(
-          { nodes: this.nodesMap.size },
-          'Aqualink initiation was a success, nodes were created.'
-        )
-        return this
-      } catch (error) {
-        for (const node of this.nodesMap.values()) {
-          node.destroy()
-        }
-        throw error
-      } finally {
-        this.initializing = null
-      }
-    })()
+    this.initializing = this.initializeNodes()
+
     return this.initializing
+  }
+
+  private async initializeNodes(): Promise<this> {
+    try {
+      await this.createNode()
+      if (this.destroyed) {
+        throw new Error('Aqua was destroyed during initialization.')
+      }
+
+      this.initiated = true
+      this.logger.info({ nodes: this.nodesMap.size }, 'AquaLink initialized.')
+
+      return this
+    } catch (error) {
+      for (const node of this.nodesMap.values()) {
+        node.destroy()
+      }
+
+      throw error
+    } finally {
+      this.initializing = null
+    }
   }
 
   /** With no argument, starts configured nodes. With config, adds one node at runtime.
@@ -229,32 +247,47 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     if (this.destroyed) {
       throw new Error('Aqua is destroyed.')
     }
+
     const NodeClass = this.options.structures?.Node ?? Node
+
     for (const config of options ? [options] : this.nodes) {
       const name = config.name ?? config.host
       if (this.nodesMap.has(name)) {
         continue
       }
+
       const node = new NodeClass(this, config)
       this.nodesMap.set(name, node)
+
       try {
         this.emit('nodeCreate', node)
-        this.logger.debug(
-          { node: name },
-          'CreateNode recived, now trying to connect.'
-        )
+        this.logger.debug({ node: name }, 'Connecting to node.')
         await node.connect()
       } catch (error) {
         node.destroy()
         throw error
       }
     }
+
     return this
   }
 
   protected wrapTrack(data: TrackData, requester?: unknown, node?: Node) {
     const TrackClass = this.options.structures?.Track ?? Track
+
     return new TrackClass(data, requester, node)
+  }
+
+  private searchNode(nodes: ResolveOptions['nodes']) {
+    if (typeof nodes === 'string') {
+      return this.nodesMap.get(nodes)
+    }
+
+    if (Array.isArray(nodes)) {
+      return nodes.find((node) => node.connected)
+    }
+
+    return nodes ?? this.getNode() ?? undefined
   }
 
   /** Load tracks from a query, URL or playlist. Object input returns a ResolveResponse.
@@ -274,42 +307,34 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     source?: string,
     suppliedNode?: Node
   ): Promise<ResolveResponse | Track[] | undefined> {
-    const usesOptionsObject = typeof queryOrOptions !== 'string'
-    const options = usesOptionsObject
-      ? queryOrOptions
-      : { query: queryOrOptions, source }
+    const tracksOnly = typeof queryOrOptions === 'string'
+    const options: ResolveOptions = tracksOnly
+      ? { query: queryOrOptions, source }
+      : queryOrOptions
+
     if (!options.query) {
       throw new TypeError('A query is required.')
     }
-    const requestedNode = options.nodes ?? suppliedNode
-    let node: Node | null | undefined
 
-    if (typeof requestedNode === 'string') {
-      node = this.nodesMap.get(requestedNode)
-    } else if (Array.isArray(requestedNode)) {
-      node = requestedNode.find((candidate) => candidate.connected)
-    } else {
-      node = requestedNode ?? this.getNode()
-    }
-
-    if (!node) {
-      if (usesOptionsObject) {
-        throw new Error('No connected node is available.')
-      }
-      return undefined
-    }
-    const result = await node.rest.loadTracks(
+    const node = this.searchNode(options.nodes ?? suppliedNode)
+    const result = await node?.rest.loadTracks(
       options.query,
       options.source ?? this.defaultSearchPlatform
     )
+
     if (!result) {
-      if (usesOptionsObject) {
-        throw new Error('Track loading failed.')
+      if (tracksOnly) {
+        return undefined
       }
-      return undefined
+
+      throw new Error(
+        node ? 'Track loading failed.' : 'No connected node is available.'
+      )
     }
+
     const response = this.constructResponse(result, options.requester, node)
-    return usesOptionsObject ? response : response.tracks
+
+    return tracksOnly ? response.tracks : response
   }
 
   /** Wrap a server load result using structures.Track. Preserves playlist and plugin metadata. */
@@ -325,15 +350,16 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
       pluginInfo: result.pluginInfo ?? {},
       tracks: []
     }
+
+    const wrap = (data: TrackData) => this.wrapTrack(data, requester, node)
+
     switch (result.loadType) {
       case 'track':
         response.pluginInfo = result.data.pluginInfo ?? response.pluginInfo
-        response.tracks = [this.wrapTrack(result.data, requester, node)]
+        response.tracks = [wrap(result.data)]
         break
       case 'search':
-        response.tracks = result.data.map((data) =>
-          this.wrapTrack(data, requester, node)
-        )
+        response.tracks = result.data.map(wrap)
         break
       case 'playlist':
         response.playlistInfo = {
@@ -344,9 +370,8 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
           ...result.data.info
         }
         response.pluginInfo = result.data.pluginInfo ?? response.pluginInfo
-        response.tracks = result.data.tracks.map((data) =>
-          this.wrapTrack(data, requester, node)
-        )
+        response.tracks = result.data.tracks.map(wrap)
+
         for (const track of response.tracks) {
           track.playlist = response.playlistInfo
         }
@@ -355,6 +380,7 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
         response.exception = result.data
         break
     }
+
     return response
   }
 
@@ -363,38 +389,26 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
    * @example await aqua.restorePlayer(player)
    */
   async restorePlayer(player: Player) {
-    const voice = player.connection.getVoiceInfo()
-    if (
-      !voice.endpoint ||
-      !voice.sessionId ||
-      !voice.token ||
-      !voice.channelId
-    ) {
+    const update: PlayerUpdate = {
+      volume: player.volume,
+      paused: player.paused,
+      filters: player.filters.toJSON()
+    }
+
+    const track = player.current
+    if (track?.encoded) {
+      update.track = {
+        encoded: track.encoded,
+        userData: track.userData ?? undefined
+      }
+      update.position = player.position
+    }
+
+    if (!(await player.connection.attemptResume(update))) {
       throw new Error(
         'Complete Discord voice credentials are needed for restoration.'
       )
     }
-    await player.updatePlayer({
-      voice: {
-        endpoint: voice.endpoint,
-        token: voice.token,
-        sessionId: voice.sessionId,
-        channelId: voice.channelId
-      },
-      ...(player.current?.encoded
-        ? {
-            track: {
-              encoded: player.current.encoded,
-              userData: player.current.userData ?? undefined
-            },
-            position: player.position
-          }
-        : {}),
-      volume: player.volume,
-      paused: player.paused,
-      filters: player.filters.toJSON()
-    })
-    player.connected = true
     this.emit('playerReconnected', player, { node: player.node })
   }
 
@@ -404,50 +418,7 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
    * @example await aqua.savePlayer('./players.jsonl')
    */
   async savePlayer(filePath = './AquaPlayers.jsonl') {
-    const serialize = (track: Track) =>
-      this.persistTracks === 'full' ? track.toJSON() : track.uri
-    const nodeSessions = Object.fromEntries(
-      Array.from(this.nodesMap.values())
-        .filter((node) => node.sessionId)
-        .map((node) => [node.name, node.sessionId])
-    )
-    const lines = [
-      JSON.stringify({ type: 'node_sessions', data: nodeSessions })
-    ]
-    for (const player of this.players.values()) {
-      if (!player.guildId || !player.voiceChannel || player.destroyed) {
-        continue
-      }
-      const record: SavedPlayerData = {
-        g: player.guildId,
-        t: player.textChannel ?? '',
-        v: player.voiceChannel,
-        u: player.current ? serialize(player.current) : null,
-        ud: player.current?.userData ?? null,
-        p: player.position,
-        ts: Date.now(),
-        q: (player.hasQueue
-          ? player.queue.toArray().slice(0, this.options.maxQueueSave ?? 10)
-          : []
-        )
-          .map(serialize)
-          .filter((track): track is string | TrackData => track !== null),
-        r: player.current?.toJSON().requester ?? null,
-        vol: player.volume,
-        pa: player.paused,
-        pl: player.playing,
-        nw: null
-      }
-      lines.push(JSON.stringify(record))
-    }
-    const temporary = `${filePath}.${randomUUID()}.tmp`
-    try {
-      await writeFile(temporary, `${lines.join('\n')}\n`, { flag: 'wx' })
-      await rename(temporary, filePath)
-    } catch (error) {
-      await unlink(temporary).catch(() => {})
-      throw error
-    }
+    return savePlayers(this, filePath)
   }
 
   /** Read saved JSONL, rejoin channels and restore playback. Existing guild players are skipped.
@@ -455,66 +426,41 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
    * @example await aqua.loadPlayers('./players.jsonl')
    */
   async loadPlayers(filePath = './AquaPlayers.jsonl') {
-    const content = await readFile(filePath, 'utf8')
-    const saved: unknown[] = content
-      .split(/\r?\n/)
-      .filter((line) => line.trim())
-      .map((line) => JSON.parse(line))
-    for (const record of saved as SavedPlayerData[]) {
-      if (record && 'type' in record && record.type === 'node_sessions') {
-        continue
-      }
-      if (
-        !record ||
-        typeof record.g !== 'string' ||
-        typeof record.v !== 'string' ||
-        !Array.isArray(record.q)
-      ) {
-        throw new TypeError('Invalid saved player.')
-      }
+    const records = await readPlayers(filePath)
+
+    for (const record of records) {
       if (this.players.has(record.g)) {
         continue
       }
+
       const player = await this.createConnection({
         guildId: record.g,
         voiceChannel: record.v,
         textChannel: record.t,
         defaultVolume: record.vol
       })
-      const restore = async (value: string | TrackData) =>
-        typeof value === 'string'
-          ? (
-              await this.resolve({
-                query: value,
-                requester: record.r,
-                nodes: player.node
-              })
-            ).tracks[0]
-          : this.wrapTrack(value, record.r, player.node)
+
+      const restore = async (value: string | TrackData) => {
+        if (typeof value !== 'string') {
+          return this.wrapTrack(value, record.r, player.node)
+        }
+
+        const result = await this.resolve({
+          query: value,
+          requester: record.r,
+          nodes: player.node
+        })
+
+        return result.tracks[0]
+      }
+
       try {
-        const current = record.u ? await restore(record.u) : null
-        for (const entry of record.q.slice(
-          0,
-          this.options.maxTracksRestore ?? 20
-        )) {
-          const track = await restore(entry)
-          if (track) {
-            player.queue.add(track)
-          }
-        }
-        if (current) {
-          current.userData = record.ud
-          if (record.pl) {
-            await player.playNext(current, {
-              paused: record.pa,
-              startTime: record.p
-            })
-          } else {
-            player.current = current
-            player.position = record.p
-            player.paused = record.pa
-          }
-        }
+        await restoreTracks(
+          player,
+          record,
+          this.options.maxTracksRestore ?? 20,
+          restore
+        )
       } catch (error) {
         await player.destroy()
         throw error
@@ -530,27 +476,25 @@ export default class AquaManager extends EventEmitter<AquaEventMap> {
     if (this.destruction) {
       return this.destruction
     }
+
     this.destroyed = true
-    this.destruction = (async () => {
-      await this.initializing?.catch(() => {})
-      const results = await Promise.allSettled(
-        Array.from(this.players.values(), (player) => player.destroy())
-      )
-      for (const node of this.nodesMap.values()) {
-        node.destroy()
-      }
-      this.initiated = false
-      this.removeAllListeners()
-      const errors = results.filter(
-        (result) => result.status === 'rejected'
-      ) as PromiseRejectedResult[]
-      if (errors.length) {
-        throw new AggregateError(
-          errors.map((result) => result.reason),
-          'Aqua cleanup failed.'
-        )
-      }
-    })()
+    this.destruction = this.cleanup()
+
     return this.destruction
+  }
+
+  private async cleanup() {
+    await this.initializing?.catch(() => {})
+    const results = await Promise.allSettled(
+      Array.from(this.players.values(), (player) => player.destroy())
+    )
+
+    for (const node of this.nodesMap.values()) {
+      node.destroy()
+    }
+
+    this.initiated = false
+    this.removeAllListeners()
+    throwCleanupErrors(results, 'Aqua cleanup failed.')
   }
 }

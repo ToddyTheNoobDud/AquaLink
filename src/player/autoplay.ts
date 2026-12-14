@@ -7,51 +7,95 @@ export async function getAutoplayTrack(player: Player): Promise<Track | null> {
   if (!previous) {
     return null
   }
-  if (previous.sourceName === 'spotify') {
-    return spotifyAutoplay(player, previous)
+
+  switch (previous.sourceName) {
+    case 'spotify':
+      return spotifyAutoplay(player, previous)
+    case 'soundcloud':
+      return soundcloudAutoplay(player, previous)
+    default:
+      return youtubeAutoplay(player, previous)
+  }
+}
+
+async function search(
+  player: Player,
+  previous: Track,
+  query: string,
+  source?: string
+) {
+  if (!query) {
+    return []
   }
 
-  const options = { requester: previous.requester, nodes: player.node }
-  let seed: Track | undefined = previous
-  let query: string
-  if (previous.sourceName === 'soundcloud') {
-    if (!previous.author) {
-      return null
-    }
-    // SoundCloud has no standard recommendation prefix. Search the artist instead.
-    query = `scsearch:${previous.author}`
-  } else {
-    if (seed.sourceName !== 'youtube' && seed.sourceName !== 'ytmusic') {
-      const search = [seed.author, seed.title].filter(Boolean).join(' - ')
-      if (!search) {
-        return null
-      }
-      const result = await player.aqua.resolve({
-        ...options,
-        source: 'ytmsearch',
-        query: search
-      })
-      seed = result.tracks.find(
-        (track) =>
-          track.sourceName === 'youtube' || track.sourceName === 'ytmusic'
-      )
-    }
-    if (!seed?.identifier) {
-      return null
-    }
-    const identifier = encodeURIComponent(seed.identifier)
-    query = `https://www.youtube.com/watch?v=${identifier}&list=RD${identifier}`
+  const result = await player.aqua.resolve({
+    query,
+    source,
+    requester: previous.requester,
+    nodes: player.node
+  })
+
+  return result.tracks
+}
+
+function searchTitle(track: Track) {
+  return [track.author, track.title].filter(Boolean).join(' - ')
+}
+
+async function soundcloudAutoplay(player: Player, previous: Track) {
+  if (!previous.author) {
+    return null
   }
 
-  const result = await player.aqua.resolve({ ...options, query })
+  // SoundCloud has no standard recommendation prefix. Search the artist instead.
+  const tracks = await search(player, previous, `scsearch:${previous.author}`)
+
   return (
-    result.tracks.find(
+    tracks.find(
       (track) =>
+        track.sourceName === 'soundcloud' &&
         track.identifier &&
-        track.identifier !== seed.identifier &&
-        (previous.sourceName !== 'soundcloud' ||
-          track.sourceName === 'soundcloud')
+        track.identifier !== previous.identifier
     ) ?? null
+  )
+}
+
+function isYoutube(track: Track) {
+  return track.sourceName === 'youtube' || track.sourceName === 'ytmusic'
+}
+
+async function youtubeAutoplay(player: Player, previous: Track) {
+  let seed: Track | undefined = previous
+  if (!isYoutube(previous)) {
+    const tracks = await search(
+      player,
+      previous,
+      searchTitle(previous),
+      'ytmsearch'
+    )
+    seed = tracks.find(isYoutube)
+  }
+
+  if (!seed?.identifier) {
+    return null
+  }
+
+  const identifier = encodeURIComponent(seed.identifier)
+  const query = `https://www.youtube.com/watch?v=${identifier}&list=RD${identifier}`
+  const tracks = await search(player, previous, query)
+
+  return (
+    tracks.find(
+      (track) => track.identifier && track.identifier !== seed.identifier
+    ) ?? null
+  )
+}
+
+function isSpotifyTrack(track: Track) {
+  return (
+    track.sourceName === 'spotify' &&
+    !!track.identifier &&
+    track.identifier !== 'local'
   )
 }
 
@@ -60,28 +104,18 @@ async function spotifyAutoplay(
   player: Player,
   previous: Track
 ): Promise<Track | null> {
-  const options = { requester: previous.requester, nodes: player.node }
-  let seed = previous
-  if ((!seed.identifier || seed.identifier === 'local') && !seed.isrc) {
-    const query = [seed.author, seed.title].filter(Boolean).join(' - ')
-    if (!query) {
-      return null
-    }
-    const result = await player.aqua.resolve({
-      ...options,
-      source: 'spsearch',
-      query
-    })
-    const match = result.tracks.find(
-      (track) =>
-        track.sourceName === 'spotify' &&
-        track.identifier &&
-        track.identifier !== 'local'
+  let seed: Track | undefined = previous
+  if (!isSpotifyTrack(previous) && !previous.isrc) {
+    const matches = await search(
+      player,
+      previous,
+      searchTitle(previous),
+      'spsearch'
     )
-    if (!match) {
+    seed = matches.find(isSpotifyTrack)
+    if (!seed) {
       return null
     }
-    seed = match
   }
 
   const trackId = seed.identifier === 'local' ? '' : seed.identifier
@@ -90,55 +124,53 @@ async function spotifyAutoplay(
     : null
   let query = seedQuery
   if (!player.node.isNodelink) {
-    if (seed.isrc) {
-      query = `sprec:mix:isrc:${seed.isrc}`
-    } else if (trackId) {
-      query = `sprec:mix:track:${trackId}`
-    }
+    query = seed.isrc
+      ? `sprec:mix:isrc:${seed.isrc}`
+      : `sprec:mix:track:${trackId}`
   }
+
   if (!query) {
     return null
   }
-  let result = await player.aqua.resolve({ ...options, query })
-  if (!result.tracks.length && seedQuery && query !== seedQuery) {
-    result = await player.aqua.resolve({ ...options, query: seedQuery })
+
+  let tracks = await search(player, previous, query)
+  if (!tracks.length && seedQuery && query !== seedQuery) {
+    tracks = await search(player, previous, seedQuery)
   }
+
   return (
-    result.tracks.find(
+    tracks.find(
       (track) =>
-        track.sourceName === 'spotify' &&
-        track.identifier &&
-        track.identifier !== 'local' &&
+        isSpotifyTrack(track) &&
         track.identifier !== seed.identifier &&
         (!seed.isrc || track.isrc !== seed.isrc)
     ) ?? null
   )
 }
 
+function canAutoplay(player: Player) {
+  return (
+    player.isAutoplayEnabled &&
+    !player.destroyed &&
+    player.connected &&
+    !player.playing &&
+    !player.current
+  )
+}
+
 /** Selection can wait on the node. Check playback again before starting its result. */
 export async function startAutoplay(player: Player): Promise<void> {
-  if (
-    !player.isAutoplayEnabled ||
-    player.destroyed ||
-    !player.connected ||
-    player.playing ||
-    player.current ||
-    (player.hasQueue && player.queue.size)
-  ) {
+  if (!canAutoplay(player) || (player.hasQueue && player.queue.size)) {
     return
   }
+
   try {
     const policy = player.aqua.options?.autoplay
     const track = await (policy ? policy(player) : player.getAutoplayTrack())
-    if (
-      !player.isAutoplayEnabled ||
-      player.destroyed ||
-      !player.connected ||
-      player.playing ||
-      player.current
-    ) {
+    if (!canAutoplay(player)) {
       return
     }
+
     if (player.hasQueue && player.queue.size) {
       await player.play()
     } else if (track) {

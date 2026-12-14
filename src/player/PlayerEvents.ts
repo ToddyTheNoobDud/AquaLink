@@ -40,6 +40,7 @@ export default class PlayerEvents {
     if (this.player.destroyed) {
       return
     }
+
     try {
       switch (payload.type) {
         case 'TrackStartEvent':
@@ -80,13 +81,15 @@ export default class PlayerEvents {
   }
 
   protected eventTrack(payload: PlayerEventPayload) {
-    if (this.player.current?.encoded === payload.track?.encoded) {
+    if (
+      !payload.track ||
+      this.player.current?.encoded === payload.track.encoded
+    ) {
       return this.player.current
     }
-    if (!payload.track) {
-      return this.player.current
-    }
+
     const TrackClass = this.aqua.options?.structures?.Track ?? Track
+
     return new TrackClass(payload.track, undefined, this.player.node)
   }
 
@@ -96,6 +99,7 @@ export default class PlayerEvents {
     if (track) {
       this.player.current = track
     }
+
     this.player.playing = true
     this.player.timestamp = Date.now()
     this.emit('trackStart', track)
@@ -110,21 +114,18 @@ export default class PlayerEvents {
     const player = this.player
     const track = this.eventTrack(payload)
     this.emit('trackEnd', track, payload.reason)
+    if (!player.current || payload.track?.encoded !== player.current.encoded) {
+      return
+    }
+
+    const { reason } = payload
     if (
-      !player.current ||
-      payload.track?.encoded !== player.current.encoded ||
-      payload.reason === 'replaced'
+      !reason ||
+      !['finished', 'loadFailed', 'stopped', 'cleanup'].includes(reason)
     ) {
       return
     }
-    if (
-      payload.reason !== 'finished' &&
-      payload.reason !== 'loadFailed' &&
-      payload.reason !== 'stopped' &&
-      payload.reason !== 'cleanup'
-    ) {
-      return
-    }
+
     player.previous = player.current
     player.current = null
     player.playing = false
@@ -133,22 +134,30 @@ export default class PlayerEvents {
     if (payload.reason === 'cleanup') {
       return
     }
+
     await player.waitForPlayback()
     if (player.destroyed || player.playing || player.current) {
       return
     }
-    if (player.loop === 1 && track && payload.reason === 'finished') {
-      await player.playNext(track)
-      return
+
+    if (track && reason === 'finished') {
+      if (player.loop === 1) {
+        await player.playNext(track)
+
+        return
+      }
+
+      if (player.loop === 2) {
+        player.queue.add(track)
+      }
     }
-    if (player.loop === 2 && track && payload.reason === 'finished') {
-      player.queue.add(track)
-    }
+
     if (player.hasQueue && player.queue.size) {
       await player.playNext()
     } else if (player.isAutoplayEnabled) {
       await player.autoplay()
     }
+
     if (!player.destroyed && !player.playing && !player.current) {
       player.emit('queueEnd')
       this.aqua.emit('queueEnd', player)
@@ -170,7 +179,7 @@ export default class PlayerEvents {
 
   /** Mark voice disconnected and forward socketClosed. Doesn't automatically rejoin. */
   public async socketClosed(payload: PlayerEventPayload) {
-    this.player.connected = false
+    this.player.connection.socketClosed(payload.code)
     this.player.emit('socketClosed', payload)
     this.aqua.emit('socketClosed', this.player, payload)
   }
@@ -191,16 +200,24 @@ export default class PlayerEvents {
     ) {
       this.player.volume = payload.volume
     }
+
     if (payload.type === 'PauseEvent' && typeof payload.paused === 'boolean') {
       this.player.paused = payload.paused
     }
+
     if (payload.type === 'SeekEvent' && typeof payload.position === 'number') {
       this.player.position = payload.position
     }
+
+    if (payload.type === 'PlayerConnectedEvent') {
+      this.player.connection.setNodeConnected(true)
+    }
+
     const name = legacyNames[payload.type]
     if (!name) {
       return
     }
+
     if (payload.type.startsWith('Player') || payload.type === 'PauseEvent') {
       this.player.emit(name, payload)
       this.aqua.emit(name, this.player, payload)

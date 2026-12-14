@@ -3,30 +3,18 @@ import WebSocket from 'ws'
 import type Aqua from '../aqua/Aqua.ts'
 import type Player from '../player/Player.ts'
 import Rest from '../rest/Rest.ts'
-import type { PlayerEventPayload } from '../shared/Events.ts'
 import type {
   LavalinkInfo,
   NodelinkInfo
 } from '../types/Rest/endpoints/info.ts'
 import type { NodeStats } from '../types/Rest/endpoints/stats.ts'
-import type {
-  NodeAdditionalOptions,
-  NodeOptions,
-  RemotePlayer,
-  TrackData
-} from '../types/shared.ts'
-
-interface WebsocketPayload {
-  op?: string
-  type?: string
-  guildId?: string
-  sessionId?: string
-  resumed?: boolean
-  state?: RemotePlayer['state']
-  track?: TrackData
-  cpu?: { nodelinkLoad?: number; lavalinkLoad?: number }
-  [field: string]: unknown
-}
+import type { NodeAdditionalOptions, NodeOptions } from '../types/shared.ts'
+import {
+  handleEvent,
+  handleLyrics,
+  handlePlayerUpdate,
+  type WebsocketPayload
+} from './messages.ts'
 
 /** One server connection. The ready message makes its session usable.
  * Unknown ops go to nodeCustomOp; protocol events also go to nodeEvent on Aqua.
@@ -77,6 +65,7 @@ export default class Node extends EventEmitter {
     ) {
       throw new TypeError('Node needs a host, password/auth and a valid port.')
     }
+
     this.sessionId = options.sessionId ?? null
     this.infiniteReconnects =
       additional.infiniteReconnects ??
@@ -102,6 +91,15 @@ export default class Node extends EventEmitter {
     return this.connected && this.sessionId !== null && !this.isDestroyed
   }
 
+  private cancelReconnect() {
+    if (this.reconnectTimeoutId === null) {
+      return
+    }
+
+    clearTimeout(this.reconnectTimeoutId)
+    this.reconnectTimeoutId = null
+  }
+
   /** Open an authenticated ws socket, or return the current connecting/open socket.
    * Resolves before the handshake/ready message. Use Aqua's nodeReady event for availability.
    * @example await node.connect()
@@ -110,25 +108,27 @@ export default class Node extends EventEmitter {
     if (this.isDestroyed) {
       throw new Error('Node is destroyed.')
     }
+
     if (this.websocket && this.websocket.readyState < 2) {
       return this.websocket
     }
+
     if (!this.aqua.clientId) {
       throw new Error('Call aqua.init(clientId) first.')
     }
-    if (this.reconnectTimeoutId !== null) {
-      clearTimeout(this.reconnectTimeoutId)
-      this.reconnectTimeoutId = null
-    }
+
+    this.cancelReconnect()
     const headers: Record<string, string> = {
       Authorization: this.password,
       'User-Id': this.aqua.clientId,
       'Client-Name':
         'Aqualink/4.0.0 (https://github.com/ToddyTheNoobDud/AquaLink)'
     }
+
     if (this.sessionId) {
       headers['Session-Id'] = this.sessionId
     }
+
     const socket = new WebSocket(this.wsUrl, { headers })
     this.websocket = socket
     this.nodeState = 'CONNECTING'
@@ -136,6 +136,7 @@ export default class Node extends EventEmitter {
       if (socket !== this.websocket || this.isDestroyed) {
         return
       }
+
       this.handleWebsocketMessages({ data: data.toString() }).catch((error) =>
         this.reportError(error)
       )
@@ -154,6 +155,7 @@ export default class Node extends EventEmitter {
         this.reportError('error' in error ? error.error : error)
       }
     })
+
     return socket
   }
 
@@ -164,173 +166,143 @@ export default class Node extends EventEmitter {
     if (this.isDestroyed) {
       return
     }
+
     let parsed: WebsocketPayload
+
     try {
-      const data: unknown = JSON.parse(message.data)
-      if (
-        !data ||
-        typeof data !== 'object' ||
-        !('op' in data) ||
-        typeof data.op !== 'string'
-      ) {
+      parsed = JSON.parse(message.data)
+      if (typeof parsed?.op !== 'string') {
         throw new TypeError('Node message needs a string op.')
       }
-      parsed = data as WebsocketPayload
     } catch (error) {
       this.reportError(error)
+
       return
     }
+
     switch (parsed.op) {
-      case 'ready': {
-        if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) {
-          this.reportError(new TypeError('ready needs a sessionId.'))
-          return
-        }
-        const oldSession = this.sessionId
-        this.sessionId = parsed.sessionId
-        this.connected = true
-        this.nodeState = 'CONNECTED'
-        this.reconnectRetries = 0
-        if (this.reconnectTimeoutId !== null) {
-          clearTimeout(this.reconnectTimeoutId)
-          this.reconnectTimeoutId = null
-        }
-        if (this.autoResume) {
-          const session = await this.rest.updateSession({
-            resuming: true,
-            timeout: this.resumeTimeout
-          })
-          if (session === undefined) {
-            throw new Error('The node rejected session resuming.')
-          }
-        }
-        if (
-          this.isDestroyed ||
-          !this.connected ||
-          this.sessionId !== parsed.sessionId
-        ) {
-          return
-        }
-        this.aqua.logger.info({ node: this.name }, 'Node is ready')
-        this.emit('ready', parsed)
-        this.aqua.emit('nodeReady', this, parsed)
-        if (this.autoResume && oldSession && !parsed.resumed) {
-          for (const player of this.players) {
-            try {
-              await this.aqua.restorePlayer(player)
-            } catch (error) {
-              this.aqua.emit('reconnectionFailed', player, { error })
-              this.reportError(error)
-            }
-          }
-        }
-        break
-      }
-      case 'stats': {
-        this.aqua.logger.debug({ node: this.name }, 'got an stats')
-        delete parsed.op
-        if (parsed.cpu && 'nodelinkLoad' in parsed.cpu) {
-          delete parsed.cpu.lavalinkLoad
-        }
-        this.stats = parsed as Partial<NodeStats>
-        this.emit('stats', this.stats)
-        this.aqua.emit('nodeStats', this, this.stats)
-        break
-      }
-      case 'playerUpdate': {
-        this.aqua.logger.debug(
-          { node: this.name, guildId: parsed.guildId },
-          'i got a playerUpdate'
-        )
-        const player = this.findPlayer(parsed.guildId)
-        if (!player || !parsed.state) {
-          break
-        }
-        player.position = parsed.state.position
-        player.timestamp = parsed.state.time
-        player.ping = parsed.state.ping
-        player.connected = parsed.state.connected
-        player.emit('playerUpdate', parsed)
-        this.aqua.emit('playerUpdate', player, parsed)
-        break
-      }
+      case 'ready':
+        return this.handleReady(parsed)
+      case 'stats':
+        return this.handleStats(parsed)
+      case 'playerUpdate':
+        return handlePlayerUpdate(this, parsed)
       case 'event':
       case 'events':
-        this.aqua.logger.debug(
-          { node: this.name, type: parsed.type, guildId: parsed.guildId },
-          'recived an event.'
-        )
-        this.emit('event', parsed)
-        this.aqua.emit('nodeEvent', this, parsed)
-        if (
-          typeof parsed.type === 'string' &&
-          typeof parsed.guildId === 'string'
-        ) {
-          const player = this.findPlayer(parsed.guildId)
-          if (player) {
-            await player.handleEvents(parsed as PlayerEventPayload)
-          }
-        }
-        break
+        return handleEvent(this, parsed)
       case 'lyricsLine':
       case 'lyricsFound':
-      case 'lyricsNotFound': {
-        const player = this.findPlayer(parsed.guildId)
-        if (player) {
-          player.emit(parsed.op, player.current, parsed)
-          this.aqua.emit(parsed.op, player, player.current, parsed)
-        }
-        break
-      }
+      case 'lyricsNotFound':
+        return handleLyrics(this, parsed.op, parsed)
       default:
         this.aqua.logger.debug(
           { node: this.name, op: parsed.op },
-          'Unknown op recived, your bot can handle this one.'
+          'Received a custom node operation.'
         )
         this.emit('customOp', parsed.op, parsed)
         this.aqua.emit('nodeCustomOp', this, parsed.op, parsed)
     }
   }
 
-  private findPlayer(guildId?: string) {
-    if (!guildId) {
-      return null
+  private async handleReady(parsed: WebsocketPayload) {
+    if (typeof parsed.sessionId !== 'string' || !parsed.sessionId) {
+      this.reportError(new TypeError('ready needs a sessionId.'))
+
+      return
     }
-    const player = this.aqua.players.get(guildId)
-    return player?.node === this && !player.destroyed ? player : null
+
+    const oldSession = this.sessionId
+    this.sessionId = parsed.sessionId
+    this.connected = true
+    this.nodeState = 'CONNECTED'
+    this.reconnectRetries = 0
+    this.cancelReconnect()
+
+    if (this.autoResume) {
+      const session = await this.rest.updateSession({
+        resuming: true,
+        timeout: this.resumeTimeout
+      })
+      if (session === undefined) {
+        throw new Error('The node rejected session resuming.')
+      }
+    }
+
+    if (
+      this.isDestroyed ||
+      !this.connected ||
+      this.sessionId !== parsed.sessionId
+    ) {
+      return
+    }
+
+    this.aqua.logger.info({ node: this.name }, 'Node is ready')
+    this.emit('ready', parsed)
+    this.aqua.emit('nodeReady', this, parsed)
+    if (this.autoResume && oldSession && !parsed.resumed) {
+      await this.restorePlayers()
+    }
+  }
+
+  private async restorePlayers() {
+    for (const player of this.players) {
+      try {
+        await this.aqua.restorePlayer(player)
+      } catch (error) {
+        this.aqua.emit('reconnectionFailed', player, { error })
+        this.reportError(error)
+      }
+    }
+  }
+
+  private handleStats(parsed: WebsocketPayload) {
+    this.aqua.logger.debug({ node: this.name }, 'Received node stats.')
+    delete parsed.op
+    if (parsed.cpu && 'nodelinkLoad' in parsed.cpu) {
+      delete parsed.cpu.lavalinkLoad
+    }
+
+    this.stats = parsed as Partial<NodeStats>
+    this.emit('stats', this.stats)
+    this.aqua.emit('nodeStats', this, this.stats)
+  }
+
+  private isOpen(socket: WebSocket) {
+    return (
+      socket === this.websocket &&
+      socket.readyState === WebSocket.OPEN &&
+      !this.isDestroyed
+    )
   }
 
   /** Fetch server info after socket open, then emit nodeConnect. Does not establish readiness. */
   public async handleWebsocketOpen(event: { currentTarget: unknown }) {
     const socket = this.websocket
-    if (
-      !socket ||
-      event.currentTarget !== socket ||
-      socket.readyState !== 1 ||
-      this.isDestroyed
-    ) {
+    if (!socket || event.currentTarget !== socket || !this.isOpen(socket)) {
       return
     }
-    let info: Awaited<ReturnType<Rest['getInfo']>>
+
+    let info: LavalinkInfo | NodelinkInfo | null | undefined
+
     try {
       info = await this.rest.getInfo()
     } catch (error) {
       if (socket === this.websocket && !this.isDestroyed) {
         this.reportError(error)
       }
+
       return
     }
-    if (
-      socket !== this.websocket ||
-      socket.readyState !== 1 ||
-      this.isDestroyed
-    ) {
+
+    if (!this.isOpen(socket)) {
       return
     }
+
     if (info) {
       this.info = info
       this.isNodelink = 'isNodelink' in info && info.isNodelink === true
     }
+
     this.aqua.logger.info(
       { node: this.name, isNodelink: this.isNodelink },
       'Aqualink has connected to the node'
@@ -351,13 +323,12 @@ export default class Node extends EventEmitter {
     ) {
       return
     }
+
     this.connected = false
     this.nodeState = 'DISCONNECTED'
     this.aqua.logger.info(
       { node: this.name, code: event.code, reason: event.reason },
-      event.code === 1006
-        ? '1006 close code, probably the node got force-killed.'
-        : 'Node disconnected, see you in a bit maybe.'
+      'Node disconnected.'
     )
     this.emit('disconnect', event)
     this.aqua.emit('nodeDisconnect', this, {
@@ -372,20 +343,25 @@ export default class Node extends EventEmitter {
     if (this.isDestroyed || this.reconnectTimeoutId !== null) {
       return
     }
+
     if (this.connected || socket.readyState === 1) {
       this.aqua.logger.info(
         { node: this.name },
-        'WEBSOCKET is already connected, why a backoff would happen?'
+        'Skipping reconnect: socket is already connected.'
       )
+
       return
     }
+
     if (!this.infiniteReconnects && this.reconnectRetries >= this.maxRetries) {
       this.aqua.logger.info(
         { node: this.name, attempts: this.reconnectRetries },
         'Max retries reached, giving up for now.'
       )
+
       return
     }
+
     const delay = Math.min(
       this.reconnectTimeout *
         (this.reconnectRetries >= 2 ? this.reconnectRetries + 0.5 : 1),
@@ -396,15 +372,17 @@ export default class Node extends EventEmitter {
       if (this.isDestroyed || this.connected) {
         return
       }
+
       this.reconnectRetries++
       this.aqua.logger.info(
         { node: this.name, attempt: this.reconnectRetries, delay },
-        'Reconnection in progress, lets try this again.'
+        'Reconnecting to node.'
       )
       this.aqua.emit('nodeReconnect', this, {
         attempt: this.reconnectRetries,
         delay
       })
+
       try {
         await this.connect()
       } catch (error) {
@@ -419,7 +397,7 @@ export default class Node extends EventEmitter {
   reportError(error: unknown) {
     this.aqua.logger.error(
       { err: error, node: this.name },
-      'Node operation failed. well, that was not supposed to happen.'
+      'Node operation failed.'
     )
     this.aqua.emit('nodeError', this, error)
     if (this.listenerCount('error')) {
@@ -436,13 +414,11 @@ export default class Node extends EventEmitter {
     if (this.isDestroyed) {
       return
     }
+
     this.isDestroyed = true
     this.connected = false
     this.nodeState = 'DESTROYED'
-    if (this.reconnectTimeoutId !== null) {
-      clearTimeout(this.reconnectTimeoutId)
-    }
-    this.reconnectTimeoutId = null
+    this.cancelReconnect()
     const socket = this.websocket
     this.websocket = null
     socket?.close()
@@ -453,12 +429,14 @@ export default class Node extends EventEmitter {
           .catch((error) => this.reportError(error))
       }
     }
+
     this.players.clear()
     this.rest.destroy()
     this.sessionId = null
     if (this.aqua.nodesMap.get(this.name) === this) {
       this.aqua.nodesMap.delete(this.name)
     }
+
     this.aqua.emit('nodeDestroy', this)
     this.removeAllListeners()
   }

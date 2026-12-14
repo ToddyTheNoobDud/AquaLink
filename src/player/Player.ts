@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events'
 import type Aqua from '../aqua/Aqua.ts'
 import type Node from '../nodes/Node.ts'
+import { throwCleanupErrors } from '../shared/cleanup.ts'
 import type { PlayerEventMap, PlayerEventPayload } from '../shared/Events.ts'
 import type Track from '../shared/Track.ts'
 import type {
@@ -10,12 +11,14 @@ import type {
   PlayerOptions,
   PlayerUpdate,
   PlayOptions,
-  QueueLike
+  QueueLike,
+  VoiceUpdatePayload
 } from '../types/shared.ts'
 import { getAutoplayTrack, startAutoplay } from './autoplay.ts'
 import Connection from './Connection.ts'
 import Filters from './Filters.ts'
 import PlayerEvents from './PlayerEvents.ts'
+import { playTrack } from './playback.ts'
 import Queue from './Queue.ts'
 
 export const LOOP_MODES = Object.freeze({
@@ -79,6 +82,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
         'A connected node with a ready session is required to create a player.'
       )
     }
+
     this.aqua = aqua
     this.node = node
     this.guildId = options?.guildId
@@ -95,9 +99,11 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (queue && typeof queue !== 'function') {
       this.storedQueue = queue
     }
+
     if (this.queueEnabled && !this.lazyLoad && !this.storedQueue) {
       this.storedQueue = this.createQueue()
     }
+
     const ConnectionClass = aqua.options?.structures?.Connection ?? Connection
     const EventsClass = aqua.options?.structures?.PlayerEvents ?? PlayerEvents
     this.connection = new ConnectionClass(aqua, this)
@@ -144,9 +150,9 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (!this.queueEnabled) {
       throw new Error('This player has its queue disabled.')
     }
-    if (!this.storedQueue) {
-      this.storedQueue = this.createQueue()
-    }
+
+    this.storedQueue ??= this.createQueue()
+
     return this.storedQueue
   }
 
@@ -160,16 +166,17 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (typeof configured === 'function') {
       return configured(this)
     }
+
     const QueueClass = this.aqua.options?.structures?.Queue ?? Queue
+
     return new QueueClass()
   }
 
   /** Created on first access, using structures.Filters when supplied. */
   get filters() {
     const FiltersClass = this.aqua.options?.structures?.Filters ?? Filters
-    if (!this.storedFilters) {
-      this.storedFilters = new FiltersClass(this)
-    }
+    this.storedFilters ??= new FiltersClass(this)
+
     return this.storedFilters
   }
 
@@ -189,24 +196,33 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (this.destroyed) {
       throw new Error('Player is destroyed.')
     }
+
     const guildId = options?.guildId ?? this.guildId
     const voiceChannel = options?.voiceChannel ?? this.voiceChannel
     if (!guildId || !voiceChannel) {
       throw new Error('guildId and voiceChannel are required.')
     }
+
     this.guildId = guildId
     this.textChannel = options?.textChannel ?? this.textChannel
     this.deaf = options?.deaf ?? this.deaf
     this.mute = options?.mute ?? this.mute
-    this.voiceConnectionPromise = this.connection.joinVoice({
+    const joining = this.connection.joinVoice({
       ...options,
       guildId,
       voiceChannel,
       deaf: this.deaf,
       mute: this.mute
     })
-    await this.voiceConnectionPromise
-    return this
+    this.voiceConnectionPromise = joining
+    try {
+      await joining
+      return this
+    } finally {
+      if (this.voiceConnectionPromise === joining) {
+        this.voiceConnectionPromise = null
+      }
+    }
   }
 
   /** Serializes track changes so late responses can't clear a newer track. */
@@ -222,6 +238,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
       }
     }
     playback.then(clearPlayback, clearPlayback)
+
     return playback
   }
 
@@ -247,99 +264,79 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (track && options.userData) {
       track.userData = options.userData
     }
+
     if (this.destroyed) {
       return Promise.reject(new Error('Player is destroyed.'))
     }
-    if (
-      track &&
-      options.noReplace !== false &&
-      this.queueEnabled &&
-      (this.starting || this.playing || this.storedQueue?.size)
-    ) {
+
+    const busy = this.starting || this.playing || this.storedQueue?.size
+    if (track && this.queueEnabled && options.noReplace !== false && busy) {
       this.queue.add(track)
       track = undefined
     }
+
     if (this.starting) {
       return this.starting
     }
+
     const requestedTrack = track ?? undefined
     const starting = this.runPlayback(() =>
       this.startTrack(requestedTrack, options)
     )
     this.starting = starting
+
     const clearStarting = () => {
       if (this.starting === starting) {
         this.starting = null
       }
     }
     starting.then(clearStarting, clearStarting)
+
     return starting
   }
 
   protected async startTrack(track?: Track, options: PlayOptions = {}) {
     if (this.voiceConnectionPromise) {
       await this.voiceConnectionPromise
+    } else if (!this.destroyed && this.connection.needsFreshVoice) {
+      await this.connect()
     }
+
     if (this.destroyed) {
       throw new Error('Player is destroyed.')
     }
+
     if (!this.connected || !this.guildId) {
       throw new Error('Connect the player to voice before playing a track.')
     }
+
     if (this.playing && (!track || options.noReplace === true)) {
       return this
     }
+
     const queue = this.storedQueue
-    let next = track ?? queue?.at(0)
-    if (!next) {
+    const candidate = track ?? queue?.at(0)
+    if (!candidate) {
       return this
     }
-    if (!next.encoded) {
-      next = (await next.resolve(this.aqua)) ?? undefined
-    }
+
+    const next = candidate.encoded
+      ? candidate
+      : await candidate.resolve(this.aqua)
     if (!next?.encoded) {
       throw new Error('Failed to resolve track.')
     }
+
     if (this.destroyed || !this.connected || !this.guildId) {
       throw new Error(
         'The player left voice or was destroyed while preparing playback.'
       )
     }
-    const previous = this.current
-    const wasPlaying = this.playing
-    this.current = next
-    this.playing = true
-    const userData = options.userData ?? next.userData
-    const data: PlayerUpdate = {
-      track: { encoded: next.encoded, ...(userData ? { userData } : {}) },
-      paused: options.paused ?? false
-    }
-    if (this.volume !== 100) {
-      data.volume = this.volume
-    }
-    if (options.startTime !== undefined) {
-      data.position = options.startTime
-    }
-    try {
-      await this.updatePlayer(data, options.noReplace ?? this.queueEnabled)
-      if (this.destroyed) {
-        return this
-      }
-      if (!track && queue?.at(0) === next) {
-        queue.dequeue()
-      }
-      if (this.current === next) {
-        this.paused = options.paused ?? false
-        this.position = options.startTime ?? 0
-      }
-      return this
-    } catch (error) {
-      if (this.current === next) {
-        this.current = previous
-        this.playing = wasPlaying
-      }
-      throw error
-    }
+
+    const noReplace = options.noReplace ?? this.queueEnabled
+    await playTrack(this, next, options, noReplace, track ? undefined : queue)
+
+    return this
   }
 
   /** Stop current. Its stopped event advances the queue, autoplay or queueEnd.
@@ -347,6 +344,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
    * Clear the queue and disable autoplay first to end playback entirely.
    * @example await player.stop()
    */
+
   stop() {
     return this.runPlayback(() => this.stopTrack())
   }
@@ -355,12 +353,15 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (this.destroyed) {
       throw new Error('Player is destroyed.')
     }
+
     if (!this.current || !this.playing) {
       return this
     }
+
     if (!this.connected || !this.guildId) {
       throw new Error('Connect the player before stopping.')
     }
+
     const current = this.current
     await this.updatePlayer({
       track: { encoded: null },
@@ -372,6 +373,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
       this.paused = false
       this.position = 0
     }
+
     return this
   }
 
@@ -389,8 +391,10 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (typeof paused !== 'boolean') {
       throw new TypeError('paused must be a boolean.')
     }
+
     this.paused = paused
     await this.updatePlayer({ paused })
+
     return this
   }
 
@@ -402,14 +406,17 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (!Number.isFinite(position)) {
       throw new TypeError('position must be a finite number.')
     }
+
     if (!this.current) {
       return this
     }
+
     this.position = Math.max(
       0,
       this.current.isStream ? position : Math.min(position, this.current.length)
     )
     await this.updatePlayer({ position: this.position })
+
     return this
   }
 
@@ -420,8 +427,10 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (!Number.isFinite(volume)) {
       throw new TypeError('volume must be a finite number.')
     }
+
     this.volume = Math.max(0, Math.min(1000, volume))
     await this.updatePlayer({ volume: this.volume })
+
     return this
   }
 
@@ -434,7 +443,9 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (parsed !== 0 && parsed !== 1 && parsed !== 2) {
       throw new TypeError('Loop must be none, track, queue, 0, 1 or 2.')
     }
+
     this.loop = parsed
+
     return this
   }
 
@@ -448,19 +459,12 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     }
     // Clear our join first so its gateway echo isn't treated as a manual kick.
     await this.connection.destroy()
-    await this.aqua.send({
-      op: 4,
-      d: {
-        guild_id: this.guildId,
-        channel_id: null,
-        self_deaf: this.deaf,
-        self_mute: this.mute
-      }
-    })
+    await this.send({ channel_id: null })
     this.voiceChannel = undefined
     this.playing = false
     this.paused = false
     this.current = null
+
     return this
   }
 
@@ -469,6 +473,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
    */
   shuffle() {
     this.storedQueue?.shuffle?.()
+
     return this
   }
 
@@ -486,17 +491,20 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (this.destroyed || !this.guildId) {
       throw new Error('A registered, active player is required.')
     }
+
     const request = this.node.rest.updatePlayer({
       guildId: this.guildId,
       data,
       noReplace
     })
     this.pendingUpdates.add(request)
+
     try {
       const response = await request
       if (response === undefined) {
         throw new Error('The node rejected the player update.')
       }
+
       return response
     } finally {
       this.pendingUpdates.delete(request)
@@ -507,16 +515,17 @@ export default class Player extends EventEmitter<PlayerEventMap> {
   reportError(error: unknown) {
     this.aqua.logger.error(
       { err: error, guildId: this.guildId },
-      'Player operation failed, sadly.'
+      'Player operation failed.'
     )
     this.aqua.emit('playerError', this, error)
   }
 
   /** Send a Discord voice update using this player's IDs and mute/deaf defaults. */
-  send(data: Partial<import('../types/shared.ts').VoiceUpdatePayload['d']>) {
+  send(data: Partial<VoiceUpdatePayload['d']>) {
     if (!this.guildId) {
       throw new Error('guildId is required.')
     }
+
     return this.aqua.send({
       op: 4,
       d: {
@@ -535,6 +544,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
    */
   setAutoplay(enabled: boolean) {
     this.isAutoplayEnabled = enabled
+
     return this
   }
 
@@ -550,6 +560,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
    */
   async autoplay() {
     await startAutoplay(this)
+
     return this
   }
 
@@ -563,6 +574,7 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     if (this.destruction) {
       return this.destruction
     }
+
     this.destroyed = true
     const voiceCleanup = this.connection.destroy()
     this.storedFilters = undefined
@@ -573,44 +585,42 @@ export default class Player extends EventEmitter<PlayerEventMap> {
     this.playing = false
     this.paused = false
     this.node.players?.delete(this)
-    this.destruction = (async () => {
-      try {
-        await this.playbackPromise?.catch(() => {})
-        // A late PATCH must finish before DELETE, or it could recreate the player.
-        await Promise.allSettled(this.pendingUpdates)
-        await voiceCleanup
-        if (!options.skipRemote && this.guildId) {
-          const results = await Promise.allSettled([
-            this.voiceChannel ? this.send({ channel_id: null }) : undefined,
-            this.node.rest.destroyPlayer(this.guildId).then((response) => {
-              if (response === undefined) {
-                throw new Error('The node rejected player destruction.')
-              }
-            })
-          ])
-          const failures = results.filter(
-            (result) => result.status === 'rejected'
-          )
-          if (failures.length) {
-            throw new AggregateError(
-              failures.map(
-                (result) => (result as PromiseRejectedResult).reason
-              ),
-              'Player cleanup failed.'
-            )
-          }
-        }
-        return this
-      } finally {
-        if (this.guildId && this.aqua.players?.get(this.guildId) === this) {
-          this.aqua.players.delete(this.guildId)
-        }
-      }
-    })()
+    this.destruction = this.finishDestroy(voiceCleanup, options.skipRemote)
     this.emit('destroy')
     this.aqua.emit('playerDestroy', this)
     this.nowPlayingMessage = null
     this.removeAllListeners()
+
     return this.destruction
+  }
+
+  private async finishDestroy(voiceCleanup: Promise<void>, skipRemote = false) {
+    try {
+      await this.playbackPromise?.catch(() => {})
+      // A late PATCH must finish before DELETE, or it could recreate the player.
+      await Promise.allSettled(this.pendingUpdates)
+      await voiceCleanup
+
+      if (!skipRemote && this.guildId) {
+        const results = await Promise.allSettled([
+          this.voiceChannel ? this.send({ channel_id: null }) : undefined,
+          this.destroyRemotePlayer(this.guildId)
+        ])
+        throwCleanupErrors(results, 'Player cleanup failed.')
+      }
+
+      return this
+    } finally {
+      if (this.guildId && this.aqua.players?.get(this.guildId) === this) {
+        this.aqua.players.delete(this.guildId)
+      }
+    }
+  }
+
+  private async destroyRemotePlayer(guildId: string) {
+    const response = await this.node.rest.destroyPlayer(guildId)
+    if (response === undefined) {
+      throw new Error('The node rejected player destruction.')
+    }
   }
 }

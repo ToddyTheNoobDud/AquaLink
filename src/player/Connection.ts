@@ -1,10 +1,12 @@
 import type Aqua from '../aqua/Aqua.ts'
 import type {
   ConnectionOptions,
+  PlayerUpdate,
   VoiceServerUpdate,
   VoiceStateUpdate
 } from '../types/shared.ts'
 import type Player from './Player.ts'
+import { voiceCredentials } from './voice.ts'
 
 /** Collects Discord voice credentials and sends them to the player's node.
  * The bot forwards packets through Aqua.updateVoiceState; either packet order works.
@@ -21,7 +23,8 @@ export default class Connection {
   private pendingJoin: ReturnType<typeof Promise.withResolvers<void>> | null =
     null
   private voiceRevision = 0
-  private connectionGeneration = 0
+  private submittedRevision = -1
+  private recovery: 'fresh' | 'leaving' | 'waiting-server' | null = null
   private voiceUpdatePromise: Promise<void> | null = null
 
   constructor(aqua: Aqua, player: Player)
@@ -47,77 +50,128 @@ export default class Connection {
     }
   }
 
-  /** A join only finishes after both packets and a successful voice PATCH.
-   * @example await player.connection.joinVoice({ guildId, voiceChannel })
-   */
+  /** Playback may request a fresh allocation after a terminal close. */
+  get needsFreshVoice() {
+    return this.recovery === 'fresh' || this.recovery === 'waiting-server'
+  }
+
+  /** Wait for both Discord credentials and a connected player on the node. */
   async joinVoice(options: ConnectionOptions) {
-    if (this.connected && this.player.voiceChannel === options.voiceChannel) {
-      return this
-    }
     if (this.pendingJoin) {
       await this.pendingJoin.promise
       return this
     }
-    if (
+    const sameChannel =
       this.guildId === options.guildId &&
-      this.player.voiceChannel === options.voiceChannel &&
-      this.endpoint &&
-      this.token &&
-      this.sessionId &&
-      (await this.attemptResume())
-    ) {
+      this.player.voiceChannel === options.voiceChannel
+    if (sameChannel && this.connected) {
       return this
     }
+    if (sameChannel && this.recovery === 'waiting-server') {
+      // Discord will allocate a replacement. Do not reconnect to the old endpoint.
+      await this.waitForVoice()
+      return this
+    }
+    if (sameChannel && voiceCredentials(this)) {
+      await this.attemptResume()
+      return this
+    }
+
+    // Rejoining the same channel can be a no-op on the Gateway. Wait for the
+    // intentional leave echo before requesting a new session and server.
+    const leaveFirst = sameChannel && this.recovery === 'fresh'
     this.reset()
     this.guildId = options.guildId
     this.player.voiceChannel = options.voiceChannel
-    const pendingJoin = Promise.withResolvers<void>()
-    this.pendingJoin = pendingJoin
+    this.recovery = leaveFirst ? 'leaving' : null
+    await this.waitForVoice(() =>
+      this.aqua.send({
+        op: 4,
+        d: {
+          guild_id: options.guildId,
+          channel_id: leaveFirst ? null : options.voiceChannel,
+          self_deaf: options.deaf ?? true,
+          self_mute: options.mute ?? false
+        }
+      })
+    )
+    return this
+  }
+
+  private async waitForVoice(start?: () => Promise<void>) {
+    const pending = Promise.withResolvers<void>()
+    this.pendingJoin = pending
     const timeout = setTimeout(
-      () =>
-        pendingJoin.reject(new Error('Discord voice connection timed out.')),
+      () => pending.reject(new Error('Discord voice connection timed out.')),
       this.aqua.options?.voiceTimeout ?? 15000
     )
     try {
-      await Promise.all([
-        this.aqua.send({
-          op: 4,
-          d: {
-            guild_id: options.guildId,
-            channel_id: options.voiceChannel,
-            self_deaf: options.deaf ?? true,
-            self_mute: options.mute ?? false
-          }
-        }),
-        pendingJoin.promise
-      ])
-      return this
+      await Promise.all([pending.promise, start?.()])
     } catch (error) {
-      this.connected = false
-      this.endpoint = null
-      this.token = undefined
-      this.sessionId = undefined
-      this.connectionGeneration++
+      if (this.pendingJoin === pending) {
+        if (this.recovery === 'leaving') {
+          this.recovery = 'fresh'
+        } else if (!this.recovery) {
+          this.reset()
+        }
+      }
       throw error
     } finally {
       clearTimeout(timeout)
-      if (this.pendingJoin === pendingJoin) {
+      if (this.pendingJoin === pending) {
         this.pendingJoin = null
       }
     }
   }
 
+  /** Drop rejected credentials without discarding the player or its queue. */
+  socketClosed(code?: number) {
+    this.connected = false
+    // The old socket may close during an intentional leave or reallocation.
+    if (this.recovery === 'leaving' || this.recovery === 'waiting-server') {
+      return
+    }
+    if (code === 4015 || code === 4006 || code === 4009) {
+      this.endpoint = null
+      this.token = undefined
+      this.voiceRevision++
+      this.recovery = 'fresh'
+    }
+    this.pendingJoin?.reject(
+      new Error(`Voice socket closed (${code ?? 'unknown'}).`)
+    )
+  }
+
+  /** Ignore confirmations from a superseded join or a closed voice socket. */
+  setNodeConnected(connected: boolean) {
+    if (
+      connected &&
+      (this.recovery || this.submittedRevision !== this.voiceRevision)
+    ) {
+      return
+    }
+    this.connected = connected
+    if (connected && !this.voiceUpdatePromise) {
+      this.pendingJoin?.resolve()
+    }
+  }
+
   /** Accept VOICE_SERVER_UPDATE data. Identical credentials don't send another PATCH. */
   async setServerUpdate(data: VoiceServerUpdate) {
+    if (this.recovery === 'leaving') {
+      return
+    }
     if (
+      data.endpoint !== null &&
       this.endpoint === data.endpoint &&
       this.token === data.token &&
       this.guildId === data.guild_id
     ) {
       return
     }
+    this.recovery = data.endpoint ? null : 'waiting-server'
     this.endpoint = data.endpoint
-    this.token = data.token
+    this.token = data.endpoint ? data.token : undefined
     this.guildId = data.guild_id
     this.connected = false
     this.voiceRevision++
@@ -126,6 +180,19 @@ export default class Connection {
 
   /** Accept the bot's VOICE_STATE_UPDATE data. Moves update the channel; a kick destroys Player. */
   async setStateUpdate(data: VoiceStateUpdate) {
+    if (this.recovery === 'leaving') {
+      if (data.channel_id === null) {
+        this.recovery = null
+        if (this.pendingJoin) {
+          try {
+            await this.player.send({})
+          } catch (error) {
+            this.pendingJoin?.reject(error)
+          }
+        }
+      }
+      return
+    }
     if (data.channel_id === null) {
       // disconnect() clears our join before its gateway echo reaches this handler.
       const wasInVoice =
@@ -150,6 +217,7 @@ export default class Connection {
     }
     this.sessionId = data.session_id
     this.player.voiceChannel = data.channel_id
+    this.connected = false
     this.voiceRevision++
     if (oldChannel && oldChannel !== data.channel_id) {
       this.player.emit('playerMove', oldChannel, data.channel_id)
@@ -158,48 +226,19 @@ export default class Connection {
     await this.updateVoice()
   }
 
-  private async updateVoice(): Promise<void> {
+  private async updateVoice(restore?: PlayerUpdate): Promise<void> {
     if (this.voiceUpdatePromise) {
       await this.voiceUpdatePromise
       // A complete packet may arrive while an incomplete attempt is finishing.
-      if (!this.connected) {
+      if (this.submittedRevision !== this.voiceRevision) {
         await this.updateVoice()
       }
+
       return
     }
-    const applyVoiceUpdates = async () => {
-      let appliedRevision = -1
-      // Repeat if new credentials arrived while the node was receiving the previous ones.
-      while (appliedRevision !== this.voiceRevision) {
-        appliedRevision = this.voiceRevision
-        const connectionGeneration = this.connectionGeneration
-        const { endpoint, token, sessionId, guildId } = this
-        const channelId = this.player.voiceChannel
-        if (
-          !endpoint ||
-          !token ||
-          !sessionId ||
-          !guildId ||
-          !channelId ||
-          this.player.destroyed
-        ) {
-          return
-        }
-        await this.player.updatePlayer(
-          { voice: { endpoint, token, sessionId, channelId } },
-          true
-        )
-        if (connectionGeneration !== this.connectionGeneration) {
-          continue
-        }
-        if (appliedRevision !== this.voiceRevision) {
-          continue
-        }
-        this.connected = true
-        this.pendingJoin?.resolve()
-      }
-    }
-    this.voiceUpdatePromise = applyVoiceUpdates()
+
+    this.voiceUpdatePromise = this.applyVoiceUpdates(restore)
+
     try {
       await this.voiceUpdatePromise
     } catch (error) {
@@ -210,6 +249,35 @@ export default class Connection {
       }
     } finally {
       this.voiceUpdatePromise = null
+      if (this.connected) {
+        this.pendingJoin?.resolve()
+      }
+    }
+  }
+
+  private async applyVoiceUpdates(restore?: PlayerUpdate) {
+    // A packet arriving during the request can replace the credentials.
+    while (!this.player.destroyed && this.guildId) {
+      const voice = voiceCredentials(this)
+      if (!voice) {
+        return
+      }
+
+      const revision = this.voiceRevision
+      this.submittedRevision = revision
+      const response = await this.player.updatePlayer(
+        { ...restore, voice },
+        !restore
+      )
+      restore = undefined
+
+      if (revision === this.voiceRevision) {
+        if (response?.state?.connected) {
+          this.connected = true
+        }
+
+        return
+      }
     }
   }
 
@@ -217,20 +285,20 @@ export default class Connection {
    * This doesn't send a Discord join request and never runs on a timer.
    * @example const connected = await player.connection.attemptResume()
    */
-  async attemptResume() {
-    const voice = this.getVoiceInfo()
-    if (
-      !voice.endpoint ||
-      !voice.token ||
-      !voice.sessionId ||
-      !voice.channelId ||
-      !this.guildId
-    ) {
+  async attemptResume(restore?: PlayerUpdate) {
+    if (this.pendingJoin) {
+      await this.pendingJoin.promise
+      return this.connected
+    }
+
+    if (!this.guildId || !voiceCredentials(this)) {
       return false
     }
+
     this.connected = false
     this.voiceRevision++
-    await this.updateVoice()
+    await this.waitForVoice(() => this.updateVoice(restore))
+
     return this.connected
   }
 
@@ -240,7 +308,7 @@ export default class Connection {
   }
 
   private reset(error?: Error) {
-    this.connectionGeneration++
+    this.recovery = null
     this.voiceRevision++
     this.connected = false
     this.endpoint = null
@@ -254,15 +322,10 @@ export default class Connection {
   /** Clear credentials, cancel a pending join and wait for any voice PATCH to settle.
    * Doesn't leave Discord by itself; Player owns that operation.
    */
-  destroy() {
+  async destroy() {
     this.reset(new Error('Voice connection destroyed.'))
     this.pendingJoin = null
     // A voice PATCH already accepted by fetch must settle before remote deletion.
-    return (
-      this.voiceUpdatePromise?.then(
-        () => {},
-        () => {}
-      ) ?? Promise.resolve()
-    )
+    await this.voiceUpdatePromise?.catch(() => {})
   }
 }

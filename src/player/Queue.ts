@@ -1,3 +1,4 @@
+import { shuffle } from '../shared/shuffle.ts'
 import type Track from '../shared/Track.ts'
 
 /** FIFO of waiting tracks. current belongs to Player, never to the queue.
@@ -22,9 +23,10 @@ export default class Queue {
    * @example queue.add(first, second)
    */
   add(...tracks: Track[]) {
-    for (let index = 0; index < tracks.length; index++) {
-      this.tracks.push(tracks[index] as Track)
+    for (const track of tracks) {
+      this.tracks.push(track)
     }
+
     return this
   }
 
@@ -44,7 +46,9 @@ export default class Queue {
     if (index < 0) {
       return false
     }
+
     this.tracks.splice(index, 1)
+
     return true
   }
 
@@ -67,29 +71,23 @@ export default class Queue {
    * @example queue.move(2, 0)
    */
   move(from: number, to: number) {
-    if (
-      !Number.isInteger(from) ||
-      !Number.isInteger(to) ||
-      from < 0 ||
-      to < 0 ||
-      from >= this.size ||
-      to >= this.size
-    ) {
+    const inBounds = (index: number) =>
+      Number.isInteger(index) && index >= 0 && index < this.size
+
+    if (!inBounds(from) || !inBounds(to)) {
       return this
     }
+
     const track = this.tracks.splice(from, 1)[0] as Track
     this.tracks.splice(to, 0, track)
+
     return this
   }
 
   /** Shuffle waiting order in place and return this queue. Current is unaffected. */
   shuffle() {
-    for (let index = this.size - 1; index > 0; index--) {
-      const other = Math.floor(Math.random() * (index + 1))
-      const track = this.tracks[index] as Track
-      this.tracks[index] = this.tracks[other] as Track
-      this.tracks[other] = track
-    }
+    shuffle(this.tracks)
+
     return this
   }
 

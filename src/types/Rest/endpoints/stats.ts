@@ -34,6 +34,7 @@ export interface StatsNodelink extends Omit<StatsLavalink, 'cpu'> {
     playback: { events: Record<string, number> }
   }
 }
+
 export type NodeStats = StatsLavalink | StatsNodelink
 export type LavalinkCpuStats = StatsLavalink['cpu']
 export type NodelinkCpuStats = StatsNodelink['cpu']

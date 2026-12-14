@@ -6,6 +6,16 @@ import type {
   TrackResolutionOptions
 } from '../types/shared.ts'
 
+function serializeRequester(requester: unknown) {
+  if (!requester || typeof requester !== 'object' || !('id' in requester)) {
+    return requester
+  }
+
+  const username = 'username' in requester ? requester.username : ''
+
+  return `${requester.id}:${username}`
+}
+
 const emptyInfo: TrackInfo = {
   identifier: '',
   author: '',
@@ -149,12 +159,15 @@ export default class Track {
   }
 
   get thumbnail() {
-    return (
-      this.artworkUrl ??
-      (this.sourceName.includes('youtube') && this.identifier
-        ? `https://i.ytimg.com/vi/${this.identifier}/hqdefault.jpg`
-        : null)
-    )
+    if (this.artworkUrl != null) {
+      return this.artworkUrl
+    }
+
+    if (!this.sourceName.includes('youtube') || !this.identifier) {
+      return null
+    }
+
+    return `https://i.ytimg.com/vi/${this.identifier}/hqdefault.jpg`
   }
 
   /** Prefer the supplied artwork URL; otherwise use artworkUrl or the YouTube fallback. */
@@ -172,17 +185,12 @@ export default class Track {
    * @example const saved = JSON.stringify(track)
    */
   toJSON(): TrackData {
-    const requester = this.requester
-    const tag =
-      requester && typeof requester === 'object' && 'id' in requester
-        ? `${requester.id}:${'username' in requester ? requester.username : ''}`
-        : requester
     return {
       encoded: this.encoded,
       info: this.info,
       pluginInfo: this.pluginInfo,
       userData: this.userData,
-      requester: tag
+      requester: serializeRequester(this.requester)
     }
   }
 
@@ -194,10 +202,12 @@ export default class Track {
     if (this.encoded) {
       return this
     }
+
     const query = this.uri || `${this.author} ${this.title}`.trim()
     if (!query) {
       return null
     }
+
     const result = await aqua.resolve({
       query,
       source: options.platform,
@@ -208,9 +218,11 @@ export default class Track {
     if (!found) {
       return null
     }
+
     this.encoded = found.encoded
     this.info = found.info
     this.pluginInfo = found.pluginInfo
+
     return this
   }
 

@@ -30,6 +30,7 @@ export interface PlayerEventPayload {
   state?: RemotePlayer['state']
   [field: string]: unknown
 }
+
 export const PlayerEventsWebsocket = Object.freeze({
   trackStart: 'TrackStartEvent',
   trackEnd: 'TrackEndEvent',
@@ -176,9 +177,11 @@ export interface AquaEventMap {
   lyricsFound: [player: Player, track: Track | null, payload: unknown]
   lyricsNotFound: [player: Player, track: Track | null, payload: unknown]
 }
+
 export type AquaEvents = {
   [Name in keyof AquaEventMap]: (...args: AquaEventMap[Name]) => void
 }
+
 export type EventHandler<Value = unknown> = (
   ...args: Value[]
 ) => void | Promise<void>

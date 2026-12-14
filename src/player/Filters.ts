@@ -71,6 +71,7 @@ export default class Filters {
     options?: FilterOptions[Key]
   ) {
     this.filters[key] = enabled ? { ...defaults[key], ...options } : null
+
     return this.updateFilters()
   }
 
@@ -78,20 +79,17 @@ export default class Filters {
    * @example await player.filters.setEqualizer([{ band: 0, gain: 0.2 }])
    */
   setEqualizer(bands: EqualizerBand[]) {
-    if (
-      bands.some(
-        (band) =>
-          !Number.isInteger(band.band) ||
-          band.band < 0 ||
-          band.band > 14 ||
-          !Number.isFinite(band.gain) ||
-          band.gain < -0.25 ||
-          band.gain > 1
-      )
-    ) {
-      throw new RangeError('Equalizer bands need 0..14 and gains -0.25..1.')
+    for (const { band, gain } of bands) {
+      const validBand = Number.isInteger(band) && band >= 0 && band <= 14
+      const validGain = Number.isFinite(gain) && gain >= -0.25 && gain <= 1
+
+      if (!validBand || !validGain) {
+        throw new RangeError('Equalizer bands need 0..14 and gains -0.25..1.')
+      }
     }
+
     this.filters.equalizer = bands
+
     return this.updateFilters()
   }
 
@@ -141,7 +139,9 @@ export default class Filters {
     if (!Number.isFinite(value) || value < 0 || value > 5) {
       throw new RangeError('Bassboost needs a value between 0 and 5.')
     }
+
     const gain = (value - 1) * (1.25 / 9) - 0.25
+
     return this.setEqualizer(
       enabled ? Array.from({ length: 13 }, (_, band) => ({ band, gain })) : []
     )
@@ -172,17 +172,20 @@ export default class Filters {
    */
   async clearFilters() {
     this.filters = {}
+
     return this.updateFilters()
   }
 
   /** Build a protocol object without null-valued fields. Nested values remain shared. */
   toJSON() {
     const payload: FilterOptions = {}
+
     for (const [name, value] of Object.entries(this.filters)) {
       if (value !== null) {
         payload[name] = value
       }
     }
+
     return payload
   }
 
@@ -192,6 +195,7 @@ export default class Filters {
    */
   async updateFilters() {
     await this.player.updatePlayer({ filters: this.toJSON() })
+
     return this
   }
 }

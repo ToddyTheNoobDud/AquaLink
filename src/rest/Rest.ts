@@ -66,13 +66,16 @@ export default class Rest {
     if (!path.startsWith('/') || path.startsWith('//')) {
       throw new TypeError('Use a node-relative path starting with /.')
     }
+
     const requestHeaders = new Headers(headers)
     if (!requestHeaders.has('Authorization')) {
       requestHeaders.set('Authorization', this.nodes.password)
     }
+
     if (body !== undefined) {
       requestHeaders.set('Content-Type', 'application/json')
     }
+
     const deadline = new AbortController()
     const timer = setTimeout(
       () => deadline.abort(new Error('Node request timed out.')),
@@ -80,6 +83,7 @@ export default class Rest {
     )
     timer.unref?.()
     let response: Response
+
     try {
       response = await fetch(this.baseUrl + path, {
         method,
@@ -90,24 +94,11 @@ export default class Rest {
     } finally {
       clearTimeout(timer)
     }
+
     if (!response.ok) {
-      const text = await response.text()
-      let responseBody: unknown = text
-      try {
-        responseBody = JSON.parse(text)
-      } catch {}
-      throw Object.assign(
-        new Error(
-          `Node request failed: ${response.status} ${response.statusText}`
-        ),
-        {
-          statusCode: response.status,
-          statusMessage: response.statusText,
-          headers: Object.fromEntries(response.headers),
-          body: responseBody
-        }
-      )
+      throw await requestError(response)
     }
+
     return response
   }
 
@@ -125,15 +116,15 @@ export default class Rest {
       if (response.status === 204) {
         return null
       }
+
       if (response.headers.get('content-type')?.includes('json')) {
         return (await response.json()) as T
       }
+
       return (await response.text()) as T
     } catch (error) {
-      this.aqua.logger.error(
-        { err: error, path },
-        'Node request failed, the node had other plans.'
-      )
+      this.aqua.logger.error({ err: error, path }, 'Node request failed.')
+
       return undefined
     }
   }
@@ -143,6 +134,7 @@ export default class Rest {
     if (!this.sessionId) {
       throw new Error('Wait for node ready before using player routes.')
     }
+
     const path = `/v4/sessions/${encodeURIComponent(this.sessionId)}/players`
     if (guildId === undefined) {
       return path
@@ -201,6 +193,7 @@ export default class Rest {
     if (!this.sessionId) {
       throw new Error('Wait for node ready before updating its session.')
     }
+
     return this.makeRequest<SessionInfo>(
       `/v4/sessions/${encodeURIComponent(this.sessionId)}`,
       'PATCH',
@@ -216,10 +209,12 @@ export default class Rest {
     if (!query || source === '') {
       return Promise.resolve(undefined)
     }
+
     const identifier =
       source && !/^[a-z][a-z\d+.-]*:/i.test(query)
         ? `${source}:${query}`
         : query
+
     return this.makeRequest<LoadResult>(
       `/v4/loadtracks?identifier=${encodeURIComponent(identifier)}`
     )
@@ -276,6 +271,7 @@ export default class Rest {
     if (lang) {
       path += `&lang=${encodeURIComponent(lang)}`
     }
+
     return this.makeRequest<LyricsResponse>(path)
   }
 
@@ -289,19 +285,24 @@ export default class Rest {
       if (!info) {
         throw new Error('Fetch node info before choosing a lyrics API.')
       }
+
       this.nodes.info = info
       this.nodes.isNodelink = 'isNodelink' in info && info.isNodelink === true
     }
+
     if (this.nodes.isNodelink) {
       const encoded = track.encoded ?? track.track
       if (!encoded) {
         throw new Error('An encoded track is required for NodeLink lyrics.')
       }
+
       return this.getLoadLyrics(encoded, lang)
     }
+
     if (!track.guild_id) {
       throw new Error('A guild ID is required for player lyrics.')
     }
+
     return this.makeRequest<LyricsResponse>(
       `${this.playerPath(track.guild_id)}/track/lyrics?skipTrackSource=${skipTrackSource}`
     )
@@ -330,6 +331,7 @@ export default class Rest {
     if (!options.encoded) {
       throw new Error('Resolve mixer identifiers to an encoded track first.')
     }
+
     return this.makeRequest<Mix>(`${this.playerPath(guildId)}/mix`, 'POST', {
       track: {
         encoded: options.encoded,
@@ -344,6 +346,7 @@ export default class Rest {
     const result = await this.makeRequest<Mix[] | { mixes: Mix[] }>(
       `${this.playerPath(guildId)}/mix`
     )
+
     return Array.isArray(result) ? result : result?.mixes
   }
 
@@ -472,4 +475,25 @@ export default class Rest {
   destroy() {
     this.controller.abort(new Error('REST client destroyed.'))
   }
+}
+
+async function requestError(response: Response) {
+  const text = await response.text()
+  let body: unknown = text
+
+  try {
+    body = JSON.parse(text)
+  } catch {
+    // Some nodes send plain text on failure.
+  }
+
+  return Object.assign(
+    new Error(`Node request failed: ${response.status} ${response.statusText}`),
+    {
+      statusCode: response.status,
+      statusMessage: response.statusText,
+      headers: Object.fromEntries(response.headers),
+      body
+    }
+  )
 }

@@ -8,7 +8,6 @@ tests/
 testBot/
 comparison/
 bun.lock
-build.ts
 .vibe-wise/
 
 .env
